@@ -38,7 +38,10 @@ def list_cleaning_operations():
         {"operation": "parse_date", "data_types": ["text", "datetime"], "required": ["column"]},
         {"operation": "rename_column", "data_types": ["all"], "required": ["column", "new_column"]},
         {"operation": "drop_column", "data_types": ["all"], "required": ["column"]},
-        {"operation": "drop_duplicates", "data_types": ["all"], "required": []},
+        {"operation": "drop_duplicates", "data_types": ["all"], "required": [],
+         "note": "Exact rows by default; choose identifier columns for key-based matching. Preview before saving."},
+        {"operation": "drop_missing_rows", "data_types": ["all"], "required": [],
+         "note": "Remove rows where any/all selected columns are missing. Optional user-selected placeholders."},
         {"operation": "flag_outliers", "data_types": ["numeric"], "required": ["column", "new_column"]},
         {"operation": "clip_range", "data_types": ["numeric"], "required": ["column", "lower_bound and/or upper_bound"]},
     ]}

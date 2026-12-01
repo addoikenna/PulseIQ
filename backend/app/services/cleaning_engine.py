@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, model_validator
 Operation = Literal[
     "map_values", "trim", "case", "replace_missing", "drop_duplicates",
     "impute_missing", "convert_type", "rename_column", "drop_column",
-    "replace_values", "parse_date", "flag_outliers", "clip_range",
+    "replace_values", "parse_date", "flag_outliers", "clip_range", "drop_missing_rows",
 ]
 
 
@@ -25,7 +25,11 @@ class CleaningRule(BaseModel):
     case_style: Literal["lower", "upper", "title"] | None = None
     missing_value: str | float | int | bool | None = None
     duplicate_columns: list[str] | None = None
-    duplicate_keep: Literal["first", "last"] = "first"
+    duplicate_keep: Literal["first", "last", "most_complete", "latest"] = "first"
+    duplicate_date_column: str | None = None
+    missing_columns: list[str] | None = None
+    missing_how: Literal["any", "all"] = "any"
+    missing_tokens: list[str] = Field(default_factory=list)
     strategy: Literal["mean", "median", "mode"] | None = None
     target_type: Literal["numeric", "integer", "text", "datetime", "boolean"] | None = None
     date_format: str | None = None
@@ -37,8 +41,12 @@ class CleaningRule(BaseModel):
 
     @model_validator(mode="after")
     def check_rule(self):
-        if self.operation != "drop_duplicates" and not self.column:
+        if self.operation not in {"drop_duplicates", "drop_missing_rows"} and not self.column:
             raise ValueError(f"{self.operation} requires a column")
+        if self.operation == "drop_duplicates" and self.duplicate_keep == "latest" and not self.duplicate_date_column:
+            raise ValueError("Latest-record duplicate resolution requires duplicate_date_column")
+        if self.operation == "drop_missing_rows" and self.missing_columns is not None and not self.missing_columns:
+            raise ValueError("missing_columns cannot be empty; omit it to check all columns")
         if self.operation in {"map_values", "replace_values"} and not self.mapping:
             raise ValueError("A non-empty mapping is required")
         if self.operation == "case" and not self.case_style:
@@ -151,18 +159,87 @@ def _strict_convert(series: pd.Series, target: str, date_format: str | None, day
     return converted
 
 
+def _missing_mask(series: pd.Series, tokens: list[str]) -> pd.Series:
+    mask = series.isna()
+    if tokens and _text_column(series):
+        normalized = {str(token).strip().casefold() for token in tokens}
+        mask = mask | series.astype("string").str.strip().str.casefold().isin(normalized).fillna(False)
+    return mask.fillna(False)
+
+
+def _records(df: pd.DataFrame, indexes: list, limit: int = 5) -> list[dict]:
+    # Only return a bounded sample; never include the full dataset in preview events.
+    return [{str(k): json_value(v) for k, v in row.items()}
+            for row in df.loc[indexes[:limit]].to_dict("records")]
+
+
+def _resolve_duplicates(df: pd.DataFrame, rule: CleaningRule):
+    keys = rule.duplicate_columns or list(df.columns)
+    if not keys or any(key not in df for key in keys):
+        raise ValueError("Select valid duplicate columns")
+    work = df.reset_index(drop=True).copy()
+    work["__pulseiq_position__"] = range(len(work))
+    duplicate_mask = work.duplicated(subset=keys, keep=False)
+    duplicate_groups = int(work.loc[duplicate_mask].groupby(keys, dropna=False, sort=False).ngroups) if duplicate_mask.any() else 0
+    if rule.duplicate_keep in {"first", "last"}:
+        remove = work.duplicated(subset=keys, keep=rule.duplicate_keep)
+    else:
+        if rule.duplicate_keep == "latest":
+            date_col = rule.duplicate_date_column
+            if date_col not in df.columns:
+                raise ValueError("Unknown duplicate date column")
+            if date_col in keys:
+                raise ValueError("Date column cannot also be a duplicate key")
+            dates = pd.to_datetime(work[date_col], errors="coerce", format="mixed")
+            if duplicate_mask.any() and dates[duplicate_mask].isna().all():
+                raise ValueError("No valid date values found among duplicate records")
+            work["__pulseiq_rank__"] = dates
+            ranked = work.sort_values(["__pulseiq_rank__", "__pulseiq_position__"], ascending=[False, True], kind="stable", na_position="last")
+        else:
+            fields = [col for col in df.columns if col not in keys]
+            if not fields:
+                raise ValueError("Most-complete matching requires at least one non-key column")
+            score = pd.concat([(~_missing_mask(work[col], rule.missing_tokens)).rename(col) for col in fields], axis=1).sum(axis=1)
+            work["__pulseiq_rank__"] = score
+            ranked = work.sort_values(["__pulseiq_rank__", "__pulseiq_position__"], ascending=[False, True], kind="stable")
+        keep_positions = ranked.drop_duplicates(subset=keys, keep="first")["__pulseiq_position__"]
+        remove = ~work["__pulseiq_position__"].isin(keep_positions)
+    removed_idx = work.index[remove].tolist()
+    retained_idx = work.index[duplicate_mask & ~remove].tolist()
+    # Collision warning: key matches with different values may represent distinct events.
+    differing_groups = 0
+    if rule.duplicate_columns:
+        for _, group in df.loc[duplicate_mask.to_numpy()].groupby(keys, dropna=False, sort=False):
+            if len(group.drop_duplicates()) > 1:
+                differing_groups += 1
+    event_details = {"match_columns": keys, "resolution": rule.duplicate_keep,
+                     "duplicate_groups": duplicate_groups, "conflicting_groups": differing_groups,
+                     "removed_sample": _records(df, removed_idx),
+                     "retained_sample": _records(df, retained_idx),
+                     "tie_breaker": "first row in original dataset order"}
+    return df.loc[~remove.to_numpy()].reset_index(drop=True), len(removed_idx), event_details
+
+
 def apply_rules(df: pd.DataFrame, rules: list[CleaningRule]) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     result = df.copy(deep=True)
     events: list[dict[str, Any]] = []
     for rule in rules:
         before_rows = len(result)
         before_cols = len(result.columns)
+        details = None
         if rule.operation == "drop_duplicates":
-            keys = rule.duplicate_columns or None
-            if keys and any(c not in result.columns for c in keys):
-                raise ValueError("Unknown duplicate key column")
-            result = result.drop_duplicates(subset=keys, keep=rule.duplicate_keep).reset_index(drop=True)
-            count = before_rows - len(result)
+            result, count, details = _resolve_duplicates(result, rule)
+        elif rule.operation == "drop_missing_rows":
+            keys = rule.missing_columns or list(result.columns)
+            if any(c not in result for c in keys):
+                raise ValueError("Unknown missing-value column")
+            masks = pd.concat([_missing_mask(result[c], rule.missing_tokens).rename(c) for c in keys], axis=1)
+            remove = masks.any(axis=1) if rule.missing_how == "any" else masks.all(axis=1)
+            removed_idx = result.index[remove].tolist()
+            details = {"checked_columns": keys, "condition": rule.missing_how,
+                       "missing_tokens": rule.missing_tokens, "removed_sample": _records(result, removed_idx)}
+            count = len(removed_idx)
+            result = result.loc[~remove].reset_index(drop=True)
         else:
             col = rule.column
             assert col is not None
@@ -240,8 +317,11 @@ def apply_rules(df: pd.DataFrame, rules: list[CleaningRule]) -> tuple[pd.DataFra
                     raise ValueError(f"Unsupported operation: {rule.operation}")
                 count = _changed_count(series, new)
                 result[col] = new
-        events.append({"operation": rule.operation, "column": rule.column,
-                       "affected_rows": count, "rows_before": before_rows,
-                       "rows_after": len(result), "columns_before": before_cols,
-                       "columns_after": len(result.columns)})
+        event = {"operation": rule.operation, "column": rule.column,
+                 "affected_rows": count, "rows_before": before_rows,
+                 "rows_after": len(result), "columns_before": before_cols,
+                 "columns_after": len(result.columns)}
+        if details is not None:
+            event["details"] = details
+        events.append(event)
     return result, events
