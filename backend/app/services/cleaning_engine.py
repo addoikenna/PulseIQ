@@ -126,11 +126,68 @@ def _cast_mapping_value(value: Any, source: pd.Series) -> Any:
     return value
 
 
+def _parse_dates(series: pd.Series, date_format: str | None, dayfirst: bool) -> pd.Series:
+    """Parse common mixed date formats without corrupting ambiguous slash dates.
+
+    Recognized defaults: YYYY-MM-DD, YYYY/MM/DD, DD-Mon-YYYY,
+    and numeric DD/MM/YYYY or MM/DD/YYYY. Unambiguous slash dates
+    determine the order for their column; `dayfirst` resolves fully
+    ambiguous columns. An explicit `date_format` overrides detection.
+    """
+    import warnings
+
+    normalized = series.astype("string").str.strip()
+    normalized = normalized.mask(normalized.eq(""), pd.NA)
+    if date_format:
+        return pd.to_datetime(normalized, format=date_format, errors="coerce", dayfirst=dayfirst)
+
+    output = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if normalized.notna().sum() == 0:
+        return output
+
+    # Never parse a whole heterogeneous column using a format inferred from
+    # the first row. Each recognized representation has a fixed interpretation.
+    patterns = (
+        (r"\d{4}-\d{1,2}-\d{1,2}", "%Y-%m-%d"),
+        (r"\d{4}/\d{1,2}/\d{1,2}", "%Y/%m/%d"),
+        (r"\d{1,2}-[A-Za-z]{3}-\d{4}", "%d-%b-%Y"),
+    )
+    for pattern, fmt in patterns:
+        mask = normalized.str.fullmatch(pattern, case=False, na=False)
+        if mask.any():
+            output.loc[mask] = pd.to_datetime(normalized.loc[mask], format=fmt, errors="coerce")
+
+    slash = normalized.str.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", na=False)
+    if slash.any():
+        parts = normalized.loc[slash].str.split("/", expand=True)
+        a, b = parts[0].astype(int), parts[1].astype(int)
+        day_evidence = bool((a > 12).any())
+        month_evidence = bool((b > 12).any())
+        if day_evidence and month_evidence:
+            raise ValueError("Conflicting slash date orders; specify date_format or standardize the values first")
+        slash_dayfirst = day_evidence or (not month_evidence and dayfirst)
+        fmt = "%d/%m/%Y" if slash_dayfirst else "%m/%d/%Y"
+        output.loc[slash] = pd.to_datetime(normalized.loc[slash], format=fmt, errors="coerce")
+
+    remaining = normalized.notna() & output.isna() & ~slash
+    for pattern, _ in patterns:
+        remaining &= ~normalized.str.fullmatch(pattern, case=False, na=False)
+    if remaining.any():
+        # Fallback for uncommon formats (including timestamps). Keep the
+        # existing strict validation: never silently turn valid data into NaT.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            output.loc[remaining] = pd.to_datetime(
+                normalized.loc[remaining], errors="coerce", format="mixed", dayfirst=dayfirst
+            )
+    return output
+
+
 def _strict_convert(series: pd.Series, target: str, date_format: str | None, dayfirst: bool) -> pd.Series:
     if target == "text":
         return series.astype("string")
     if target == "datetime":
-        converted = pd.to_datetime(series, errors="coerce", format=date_format, dayfirst=dayfirst)
+        converted = _parse_dates(series, date_format=date_format, dayfirst=dayfirst)
     elif target in {"numeric", "integer"}:
         converted = pd.to_numeric(series, errors="coerce")
     elif target == "boolean":
