@@ -184,3 +184,83 @@ def download_original(analysis_id: str, user_id: str = Depends(get_current_user_
         raise HTTPException(status_code=404, detail="Original uploaded file is unavailable")
     return StreamingResponse(io.BytesIO(payload), media_type="application/octet-stream",
                              headers={"Content-Disposition": f'attachment; filename="{safe_name(analysis["filename"])}"'})
+
+
+class AnalyzeSavedVersionRequest(BaseModel):
+    analysis_id: str
+    version_id: str
+
+
+@preparation_router.post("/analyze-version", summary="Create a new analysis from an existing saved cleaning version")
+def analyze_saved_version(request: AnalyzeSavedVersionRequest,
+                          user_id: str = Depends(get_current_user_id)):
+    # Do not mutate the previous analysis. Source-version ownership is checked
+    # separately, because an analysis ID alone does not authorize a version ID.
+    source = owned_analysis(request.analysis_id, user_id)
+    db = get_supabase_client()
+    version_result = (db.table("cleaning_versions")
+                      .select("id,storage_path,events")
+                      .eq("id", request.version_id)
+                      .eq("analysis_id", request.analysis_id)
+                      .eq("user_id", user_id).limit(1).execute())
+    if not version_result.data:
+        raise HTTPException(status_code=404, detail="Cleaned dataset version not found")
+    version = version_result.data[0]
+    new_id = str(uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    new_path = build_dataset_storage_path(user_id, new_id)
+    uploaded = False
+    try:
+        # Snapshot the chosen revision into this analysis' own storage path.
+        # Future modifications to the source dataset will not change results.
+        df = download_stored_dataset(version["storage_path"])
+        if df.empty or not len(df.columns):
+            raise HTTPException(status_code=422, detail="Selected version is empty")
+        parquet_bytes = dataframe_to_parquet_bytes(df)
+        summary = analyze_dataframe(df)
+        summary["analysis_id"] = new_id
+        summary["cleaning_report"] = {
+            "source": "saved_cleaning_version", "events": version.get("events") or [],
+        }
+        summary["dataset_metadata"] = {
+            "dataset_storage_path": new_path, "dataset_format": "parquet",
+            "dataset_row_count": int(len(df)),
+            "dataset_column_count": int(len(df.columns)),
+            "dataset_stored_at": now, "dataset_expires_at": None,
+            "prediction_ready": True,
+        }
+        output = jsonable_encoder(format_analysis_response(summary, source["filename"]))
+        output.update({
+            "status": "success", "analysis_id": new_id,
+            "dataset_metadata": summary["dataset_metadata"],
+            "selected_cleaning_version_id": request.version_id,
+            "source_analysis_id": request.analysis_id,
+        })
+        db.storage.from_(DATASET_BUCKET).upload(
+            path=new_path, file=parquet_bytes,
+            file_options={"content-type": "application/octet-stream", "upsert": "false"})
+        uploaded = True
+        insertion = db.table("analyses").insert({
+            "id": new_id, "user_id": user_id, "filename": source["filename"],
+            "rows": int(len(df)), "columns": int(len(df.columns)),
+            "status": "active", "analysis_json": output,
+            "quality_score": (output.get("overview") or {}).get("data_quality_score"),
+            "dataset_storage_path": new_path, "dataset_format": "parquet",
+            "dataset_size_bytes": len(parquet_bytes),
+            "dataset_row_count": int(len(df)),
+            "dataset_column_count": int(len(df.columns)),
+            "dataset_stored_at": now, "prediction_ready": True,
+        }).execute()
+        if not insertion.data:
+            raise RuntimeError("Analysis insert did not return a saved record")
+        return output
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("Analysis from saved cleaning version failed")
+        if uploaded:
+            try:
+                db.storage.from_(DATASET_BUCKET).remove([new_path])
+            except Exception:
+                logger.warning("Unable to clean orphaned analysis snapshot: %s", new_path)
+        raise HTTPException(status_code=503, detail="Could not analyze the selected saved version") from error
